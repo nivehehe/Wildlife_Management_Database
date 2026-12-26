@@ -1,0 +1,20 @@
+column_name,description,unit_or_type
+species,Bird species name,Text
+date,Observation date (UTC),Date
+location_lat,Daily median latitude,Degrees
+location_long,Daily median longitude,Degrees
+observation_count,Tracking observations per species per day,Count
+precipitation_mm,Daily total precipitation from ERA5,mm
+NDVI,MODIS Normalized Difference Vegetation Index,Scaled index
+EVI,MODIS Enhanced Vegetation Index,Scaled index
+sampling_method,MODIS extraction method,Category
+sampling_radius_m,MODIS fallback sampling radius,m
+valid_pixel_count,Number of valid MODIS pixels,Count
+modis_composite_date,Selected MODIS composite date,Date
+u10_ms,10m eastward wind component,m/s
+v10_ms,10m northward wind component,m/s
+wind_speed_ms,Derived 10m wind speed,m/s
+temperature_c,2m air temperature,°C
+era5_grid_lat,Matched ERA5 grid latitude,Degrees
+era5_grid_long,Matched ERA5 grid longitude,Degrees
+era5_grid_distance_km,Distance to matched ERA5 grid cell,km
