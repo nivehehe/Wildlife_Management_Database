@@ -1,7 +1,7 @@
 import unittest
 import json
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from nlp.query_processor import (
     _compile_condition,
@@ -184,6 +184,16 @@ class ConditionParserTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     interpret_question(question)
 
+    def test_invalid_or_ambiguous_cross_species_questions_raise_value_error(self):
+        for question in [
+            "Which species had the highest average?",
+            "Compare average values of three species.",
+            "Show migration locations.",
+        ]:
+            with self.subTest(question=question):
+                with self.assertRaises(ValueError):
+                    interpret_question(question)
+
     def test_retrieval_and_average_queries_remain_supported(self):
         location = interpret_question(
             "Where was White Stork on 15 June 2014?"
@@ -196,6 +206,181 @@ class ConditionParserTests(unittest.TestCase):
         )
         self.assertEqual(average["operation"], "average")
         self.assertEqual(average["variable"], "temperature_c")
+
+    def test_species_retrieval_does_not_require_a_date(self):
+        interpreted = interpret_question(
+            "Show migration locations of the Western Marsh Harrier."
+        )
+        self.assertEqual(interpreted["operation"], "retrieve")
+        self.assertEqual(interpreted["species"], "Western Marsh Harrier")
+        self.assertIsNone(interpreted["start_date"])
+        self.assertIsNone(interpreted["end_date"])
+
+        cursor = Mock()
+        cursor.fetchone.return_value = {"total_matches": 360}
+        cursor.fetchall.return_value = [{"common_name": "Western Marsh Harrier"}]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        with patch("nlp.query_processor.psycopg2.connect", return_value=connection):
+            result = process_question(
+                "Show migration locations of the Western Marsh Harrier."
+            )
+
+        self.assertEqual(result["total_matches"], 360)
+        self.assertEqual(result["returned_records"], 1)
+        count_sql, count_params = cursor.execute.call_args_list[0].args
+        data_sql, data_params = cursor.execute.call_args_list[1].args
+        self.assertEqual(count_params, ["Western Marsh Harrier"])
+        self.assertEqual(data_params, ["Western Marsh Harrier"])
+        self.assertNotIn("observation_date BETWEEN", count_sql)
+        self.assertNotIn("observation_date BETWEEN", data_sql)
+        self.assertNotIn("LIMIT 200", data_sql)
+
+    def test_cross_species_maximum_average_interpretation_and_sql(self):
+        question = (
+            "Which species had the highest average wind speed during 2014?"
+        )
+        interpreted = interpret_question(question)
+        self.assertEqual(interpreted["operation"], "cross_species_max_average")
+        self.assertIsNone(interpreted["species"])
+        self.assertEqual(interpreted["variable"], "wind_speed_ms")
+        self.assertEqual(interpreted["start_date"], date(2014, 1, 1))
+        self.assertEqual(interpreted["end_date"], date(2014, 12, 31))
+
+        cursor = Mock()
+        cursor.fetchall.return_value = [
+            {"common_name": "Harrier", "average_value": 6.0,
+             "valid_records": 10, "missing_records": 0, "total_records": 10},
+            {"common_name": "Stork", "average_value": 4.0,
+             "valid_records": 10, "missing_records": 0, "total_records": 10},
+            {"common_name": "Gull", "average_value": 3.0,
+             "valid_records": 10, "missing_records": 0, "total_records": 10},
+        ]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        with patch("nlp.query_processor.psycopg2.connect", return_value=connection):
+            result = process_question(question)
+
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("AVG(m.wind_speed_ms)", sql)
+        self.assertIn("GROUP BY s.species_id, s.common_name", sql)
+        self.assertIn("ORDER BY average_value DESC NULLS LAST", sql)
+        self.assertEqual(params, [date(2014, 1, 1), date(2014, 12, 31)])
+        self.assertEqual(result["total_matches"], 30)
+        self.assertEqual(result["returned_records"], 3)
+        self.assertEqual(result["highest_average"]["species"], "Harrier")
+        self.assertEqual(len(result["records"]), 3)
+
+    def test_cross_species_average_preserves_null_counts(self):
+        question = "Compare average NDVI values of three species."
+        interpreted = interpret_question(question)
+        self.assertEqual(interpreted["operation"], "cross_species_average")
+        self.assertEqual(interpreted["variable"], "ndvi")
+        self.assertIsNone(interpreted["start_date"])
+
+        cursor = Mock()
+        cursor.fetchall.return_value = [
+            {"common_name": "Gull", "average_value": 0.4,
+             "valid_records": 2, "missing_records": 1, "total_records": 3},
+            {"common_name": "Harrier", "average_value": None,
+             "valid_records": 0, "missing_records": 3, "total_records": 3},
+            {"common_name": "Stork", "average_value": 0.6,
+             "valid_records": 2, "missing_records": 1, "total_records": 3},
+        ]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        with patch("nlp.query_processor.psycopg2.connect", return_value=connection):
+            result = process_question(question)
+
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("AVG(m.ndvi)", sql)
+        self.assertIn("COUNT(m.ndvi) AS valid_records", sql)
+        self.assertIn("COUNT(*) - COUNT(m.ndvi) AS missing_records", sql)
+        self.assertNotIn("COALESCE", sql.upper())
+        self.assertEqual(params, [])
+        self.assertEqual(result["total_matches"], 9)
+        self.assertEqual(result["returned_records"], 3)
+        self.assertEqual(result["records"][1]["average_value"], None)
+
+    def test_threshold_date_phrasings_and_precipitation_units(self):
+        cases = [
+            (
+                "On which dates did precipitation exceed 10 mm for the White Stork?",
+                "White Stork"
+            ),
+            (
+                "Find White Stork observations where precipitation was above 10 mm.",
+                "White Stork"
+            ),
+            (
+                "Which dates had precipitation greater than 10 mm for the "
+                "Lesser Black-backed Gull?",
+                "Lesser Black-backed Gull"
+            ),
+            (
+                "Find observations where precipitation exceeded 10 mm.",
+                None
+            ),
+            ("When was precipitation greater than 10 mm?", None),
+            ("Show dates with rainfall above 10 mm.", None),
+        ]
+        for question, species in cases:
+            with self.subTest(question=question):
+                interpreted = interpret_question(question)
+                self.assertEqual(interpreted["operation"], "threshold")
+                self.assertEqual(interpreted["species"], species)
+                self.assertEqual(
+                    interpreted["variable"], "precipitation_mm"
+                )
+                self.assertIsNone(interpreted["start_date"])
+                self.assertIsNone(interpreted["end_date"])
+                self.assertEqual(
+                    interpreted["threshold_conditions"][0],
+                    {
+                        "variable": "precipitation_mm",
+                        "operator": ">",
+                        "value": 10.0
+                    }
+                )
+                self.assertEqual(
+                    _compile_condition(interpreted["condition_expression"]),
+                    ("m.precipitation_mm > %s", [10.0])
+                )
+
+        cursor = Mock()
+        cursor.fetchone.return_value = {"total_matches": 12}
+        cursor.fetchall.return_value = [{"observation_date": date(2014, 1, 3)}]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        with patch("nlp.query_processor.psycopg2.connect", return_value=connection):
+            result = process_question(cases[0][0])
+
+        count_sql, count_params = cursor.execute.call_args_list[0].args
+        data_sql, data_params = cursor.execute.call_args_list[1].args
+        self.assertIn("m.precipitation_mm > %s", count_sql)
+        self.assertIn("m.precipitation_mm > %s", data_sql)
+        self.assertEqual(count_params, ["White Stork", 10.0])
+        self.assertEqual(data_params, count_params)
+        self.assertEqual(result["total_matches"], 12)
+        self.assertEqual(result["returned_records"], 1)
+
+    def test_temperature_and_wind_units_are_accepted(self):
+        examples = [
+            (
+                "Find observations where temperature was above 25 °C.",
+                "m.temperature_c > %s"
+            ),
+            (
+                "Find observations where wind speed was above 5 m/s.",
+                "m.wind_speed_ms > %s"
+            ),
+        ]
+        for question, expected_sql in examples:
+            with self.subTest(question=question):
+                self.assertEqual(
+                    compile_question(question),
+                    (expected_sql, [25.0] if "temperature" in question else [5.0])
+                )
 
     def test_average_aliases_resolve_through_environmental_allowlist(self):
         cases = {

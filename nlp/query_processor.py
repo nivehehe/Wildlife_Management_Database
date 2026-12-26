@@ -100,7 +100,7 @@ OPERATOR_ALIASES = {
 }
 
 _TOKEN_PATTERN = re.compile(
-    r">=|<=|>|<|=|\(|\)|-?(?:\d+(?:\.\d*)?|\.\d+)|[A-Za-z_][A-Za-z0-9_-]*"
+    r">=|<=|>|<|=|\(|\)|m/s|-?(?:\d+(?:\.\d*)?|\.\d+)|[A-Za-z_][A-Za-z0-9_-]*"
 )
 
 
@@ -113,6 +113,7 @@ class _ConditionParser:
 
     @staticmethod
     def _tokenize(expression):
+        expression = expression.replace("°", " ")
         tokens = []
         position = 0
 
@@ -179,6 +180,15 @@ class _ConditionParser:
         self.position += 1
         return float(token)
 
+    def _consume_optional_unit(self, column):
+        units = {
+            "temperature_c": {"c"},
+            "precipitation_mm": {"mm"},
+            "wind_speed_ms": {"m/s"}
+        }
+        if self._peek() in units.get(column, set()):
+            self._consume()
+
     def _condition(self):
         column = self._variable()
 
@@ -194,6 +204,7 @@ class _ConditionParser:
                 raise ValueError("A range condition must use 'and' between its values.")
             self._consume("and")
             upper = self._number("upper range")
+            self._consume_optional_unit(column)
             if lower > upper:
                 raise ValueError("The lower range value cannot exceed the upper value.")
             return {"kind": "range", "column": column,
@@ -227,6 +238,7 @@ class _ConditionParser:
                 f"Unsupported or incomplete condition near '{self._peek()}'."
             )
         value = self._number("threshold")
+        self._consume_optional_unit(column)
         return {
             "kind": "comparison",
             "column": column,
@@ -286,7 +298,7 @@ def _extract_condition_text(question):
     else:
         # Retain support for concise threshold questions without the word "where".
         if not re.search(
-            r"\b(?:between|above|below|under|exceeds?|greater|less|"
+            r"\b(?:between|above|below|under|exceed(?:ed|s)?|greater|less|"
             r"higher|lower|at least|at most|missing|null|available)\b|>=|<=|[<>]",
             question,
             re.IGNORECASE
@@ -313,9 +325,16 @@ def _extract_condition_text(question):
         flags=re.IGNORECASE
     )
 
-    for species_name in SPECIES:
+    for species_name in sorted(SPECIES, key=len, reverse=True):
+        species_pattern = rf"{re.escape(species_name)}"
         expression = re.sub(
-            rf"\b{re.escape(species_name)}\b",
+            rf"\bfor\s+(?:the\s+)?{species_pattern}\b",
+            "",
+            expression,
+            flags=re.IGNORECASE
+        )
+        expression = re.sub(
+            rf"\b{species_pattern}\b",
             "",
             expression,
             flags=re.IGNORECASE
@@ -448,6 +467,16 @@ def extract_date_filter(question):
 
         return start_date, end_date
 
+    year_date = re.search(
+        r"\b(?:during|in|for)\s+(\d{4})\b",
+        question,
+        re.IGNORECASE
+    )
+
+    if year_date:
+        year = int(year_date.group(1))
+        return date(year, 1, 1), date(year, 12, 31)
+
     return None, None
 
 
@@ -490,12 +519,37 @@ def interpret_question(question):
         if condition_expression is not None else []
     )
 
+    average_requested = any(
+        word in text for word in ["average", "avg", "mean"]
+    )
+    cross_species_maximum = (
+        "which species" in text
+        and average_requested
+        and re.search(
+            r"\b(?:highest|maximum|max|greatest|largest)\b",
+            text
+        ) is not None
+    )
+    cross_species_comparison = (
+        "compare" in text
+        and average_requested
+        and "species" in text
+    )
+
     # Determine operation.
     if condition_expression is not None:
 
         operation = "threshold"
 
-    elif "average" in text or "avg" in text or "mean" in text:
+    elif cross_species_maximum:
+
+        operation = "cross_species_max_average"
+
+    elif cross_species_comparison:
+
+        operation = "cross_species_average"
+
+    elif average_requested:
 
         operation = "average"
 
@@ -510,13 +564,31 @@ def interpret_question(question):
             "I could not identify the requested operation."
         )
 
-    # Threshold queries can work without a species or date filter.
-    if operation == "threshold":
+    if operation in {
+        "threshold",
+        "cross_species_max_average",
+        "cross_species_average"
+    }:
+
+        if operation != "threshold" and not selected_variable:
+            raise ValueError("Please specify an environmental variable.")
 
         return {
             "operation": operation,
             "species": selected_species,
-            "variable": None,
+            "variable": (
+                selected_variable
+                if operation in {
+                    "cross_species_max_average",
+                    "cross_species_average"
+                }
+                else (
+                    threshold_conditions[0]["variable"]
+                    if operation == "threshold"
+                    and len(threshold_conditions) == 1
+                    else None
+                )
+            ),
             "start_date": start_date,
             "end_date": end_date,
             "threshold_conditions": threshold_conditions,
@@ -534,7 +606,7 @@ def interpret_question(question):
             "Please specify one of the three supported bird species."
         )
 
-    if not start_date:
+    if operation == "average" and not start_date:
         raise ValueError(
             "Please specify a date or month and year."
         )
@@ -574,22 +646,35 @@ def process_question(question):
 
         if operation == "retrieve":
 
+            where_conditions = ["s.common_name = %s"]
+            params = [interpreted["species"]]
+
+            if interpreted["start_date"] is not None:
+                where_conditions.append(
+                    "m.observation_date BETWEEN %s AND %s"
+                )
+                params.extend([
+                    interpreted["start_date"],
+                    interpreted["end_date"]
+                ])
+
+            where_clause = " AND ".join(where_conditions)
+            limit_clause = (
+                "LIMIT 200"
+                if interpreted["start_date"] is not None
+                else ""
+            )
+
             count_sql = """
                 SELECT COUNT(*) AS total_matches
                 FROM migration_observations m
                 JOIN species s ON m.species_id = s.species_id
-                WHERE s.common_name = %s
-                  AND m.observation_date BETWEEN %s AND %s
-            """
-            count_params = (
-                interpreted["species"],
-                interpreted["start_date"],
-                interpreted["end_date"]
-            )
-            cursor.execute(count_sql, count_params)
+                WHERE {where_clause}
+            """.format(where_clause=where_clause)
+            cursor.execute(count_sql, params)
             total_matches = cursor.fetchone()["total_matches"]
 
-            sql = """
+            sql = f"""
                 SELECT
                     s.common_name,
                     s.scientific_name,
@@ -609,19 +694,11 @@ def process_question(question):
                 JOIN species s
                     ON m.species_id = s.species_id
 
-                WHERE s.common_name = %s
-                  AND m.observation_date
-                      BETWEEN %s AND %s
+                WHERE {where_clause}
 
                 ORDER BY m.observation_date
-                LIMIT 200
+                {limit_clause}
             """
-
-            params = (
-                interpreted["species"],
-                interpreted["start_date"],
-                interpreted["end_date"]
-            )
 
         # --------------------------------------------------
         # AVERAGE QUERY
@@ -662,6 +739,55 @@ def process_question(question):
                 interpreted["start_date"],
                 interpreted["end_date"]
             )
+
+        # --------------------------------------------------
+        # CROSS-SPECIES AVERAGE COMPARISONS
+        # --------------------------------------------------
+
+        elif operation in {
+            "cross_species_max_average",
+            "cross_species_average"
+        }:
+
+            variable = interpreted["variable"]
+            if variable not in set(VARIABLES.values()):
+                raise ValueError("Unsupported environmental variable.")
+
+            where_conditions = []
+            params = []
+
+            if interpreted["start_date"] is not None:
+                where_conditions.append(
+                    "m.observation_date BETWEEN %s AND %s"
+                )
+                params.extend([
+                    interpreted["start_date"],
+                    interpreted["end_date"]
+                ])
+
+            where_clause = (
+                "WHERE " + " AND ".join(where_conditions)
+                if where_conditions else ""
+            )
+            order_by = (
+                "average_value DESC NULLS LAST, s.common_name"
+                if operation == "cross_species_max_average"
+                else "s.common_name"
+            )
+
+            sql = f"""
+                SELECT
+                    s.common_name,
+                    AVG(m.{variable}) AS average_value,
+                    COUNT(m.{variable}) AS valid_records,
+                    COUNT(*) - COUNT(m.{variable}) AS missing_records,
+                    COUNT(*) AS total_records
+                FROM migration_observations m
+                JOIN species s ON m.species_id = s.species_id
+                {where_clause}
+                GROUP BY s.species_id, s.common_name
+                ORDER BY {order_by}
+            """
 
         # --------------------------------------------------
         # ENVIRONMENTAL THRESHOLD QUERY
@@ -748,6 +874,13 @@ def process_question(question):
             total_matches = (
                 records[0]["total_records"] if records else 0
             )
+        elif operation in {
+            "cross_species_max_average",
+            "cross_species_average"
+        }:
+            total_matches = sum(
+                record["total_records"] for record in records
+            )
 
         # Convert dates into JSON-compatible strings.
         for record in records:
@@ -767,7 +900,7 @@ def process_question(question):
             else:
                 interpreted_response[key] = value
 
-        return {
+        response = {
             "status": "success",
             "original_question": question,
             "interpreted_filters": interpreted_response,
@@ -777,6 +910,24 @@ def process_question(question):
             "total_matches": total_matches,
             "returned_records": len(records)
         }
+
+        if operation == "cross_species_max_average":
+            winner = next(
+                (
+                    record for record in records
+                    if record["average_value"] is not None
+                ),
+                None
+            )
+            response["highest_average"] = (
+                {
+                    "species": winner["common_name"],
+                    "average_value": winner["average_value"]
+                }
+                if winner else None
+            )
+
+        return response
 
     finally:
         try:
